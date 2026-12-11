@@ -515,6 +515,7 @@ class TestMixedInjection(unittest.TestCase):
                 "_lwd_rewind_preempted_requests",
                 "_prepare_inputs",
                 "_lwd_harvest_up_batches",
+                "_lwd_apply_up_mrope_positions",
                 "_lwd_prompt_plan",
                 "_lwd_stage_window",
                 "_lwd_h2d_stream",
@@ -538,6 +539,8 @@ class TestMixedInjection(unittest.TestCase):
             LwdHostStager=object,
             LwdUpPayloadLayout=up_payload.LwdUpPayloadLayout,
             parse_edge_id=lambda req_id: ("edge", req_id),
+            lwd_evs_positions_enabled=lambda _config: False,
+            LWD_EVS_POSITION_DIMS=3,
             get_tp_group=lambda: self.runner._fake_tp_group,
             dist=NS(
                 get_rank=lambda: 1 if self.runner.worker._lwd_is_early_recv_endpoint else 0,

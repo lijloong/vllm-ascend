@@ -25,11 +25,17 @@ from vllm.lwd_logger import lwd_logger
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
 
 LwdStageKey = tuple[ConnectionId, int]
+LWD_MROPE_POSITION_DIMS = 3
 
 
 def _stage_sort_key(key: LwdStageKey) -> tuple[int, int, int, int]:
     connection, seqno = key
     return (connection.edge_id, connection.cloud_id, connection.dp_idx, seqno)
+
+
+def _request_host_bytes(request: LwdReqEmbed) -> int:
+    """Pinned host bytes owned by one staged request."""
+    return (request.numel + request.tail_numel) * 2 + request.positions_numel * 8
 
 
 class LwdBuffer(Protocol):
@@ -67,6 +73,8 @@ class LwdReqEmbed:
     """Start of the tail region in the host buffer; -1 without tails."""
     tail_sizes: tuple[int, ...] = ()
     """Per-row bf16 elements of each tail segment, in wire order."""
+    positions_host: LwdBuffer | None = None
+    """Full-prompt int64 M-RoPE rows received through the UP aux frame."""
     recv_rows: int = 0
     consumed: int = 0
     aborted: bool = False
@@ -80,6 +88,13 @@ class LwdReqEmbed:
     def tail_numel(self) -> int:
         """Elements the tail segments of the whole prompt occupy."""
         return self.prompt_rows * sum(self.tail_sizes)
+
+    @property
+    def positions_numel(self) -> int:
+        """Elements the full-prompt M-RoPE aux frame occupies."""
+        if self.positions_host is None:
+            return 0
+        return self.prompt_rows * LWD_MROPE_POSITION_DIMS
 
     def seed_prefix(self, hit_rows: int) -> None:
         """Seed the watermarks at a prefix-cache hit boundary."""
@@ -238,6 +253,9 @@ class LwdStagedBatch:
     src_offsets: list[int] = field(default_factory=list)
     src_tail_offsets: list[tuple[int, ...]] = field(default_factory=list)
     """Per request, the source start of each tail segment."""
+    aux_segments: list[tuple[LwdBuffer, int, int]] = field(default_factory=list)
+    """Per-request destination, source offset, and size for the aux frame."""
+    aux_rows: int = 0
     created_req_ids: list[str] = field(default_factory=list)
     request_hosts: dict[str, LwdReqEmbed] = field(default_factory=dict)
     recv_bytes: int = 0
@@ -258,6 +276,7 @@ class LwdHostStager:
         max_numel: int = 0,
         empty_factory: LwdBufferFactory | None = None,
         device_factory: LwdBufferFactory | None = None,
+        positions_factory: LwdBufferFactory | None = None,
     ) -> None:
         if slots < 1:
             raise ValueError(f"slots must be >= 1, got {slots}")
@@ -266,6 +285,7 @@ class LwdHostStager:
         self.max_numel = max_numel
         self._empty_factory = empty_factory
         self._device_factory = device_factory
+        self._positions_factory = positions_factory
         self._lock = threading.Lock()
         self._slot_buffers: dict[int, LwdBuffer] = {}
         self._slot_allocation_events: dict[int, object] = {}
@@ -401,7 +421,7 @@ class LwdHostStager:
                 if req is not None and batch.request_hosts.get(req_id) is req and req._written_hi == req._stage_floor:
                     self._reqs.pop(req_id)
                     self._req_connections.pop(req_id, None)
-                    self._host_bytes -= (req.numel + req.tail_numel) * 2
+                    self._host_bytes -= _request_host_bytes(req)
 
     def abandon_connection(self, connection: ConnectionId) -> None:
         """Drop all staged and delivered state owned by one failed peer."""
@@ -430,6 +450,7 @@ class LwdHostStager:
         tail_sizes: Sequence[int] = (),
         refills: list[bool] | None = None,
         prefix_nonces: list[int] | None = None,
+        aux_rows: int = 0,
     ) -> list[tuple[LwdBuffer, int, int]]:
         """Allocate request storage and return ``(destination, source, size)`` D2H segments."""
         started = time.monotonic()
@@ -459,13 +480,17 @@ class LwdHostStager:
                 f"seqno={seqno}: {len(prefix_nonces)} prefix nonces vs {len(rows)} requests"
             )
         tail_sizes = tuple(tail_sizes)
+        total_rows = sum(rows)
+        if aux_rows not in (0, total_rows):
+            raise LwdHostStageGeometryError(f"seqno={seqno}: aux rows {aux_rows} must be 0 or total rows {total_rows}")
         batch = LwdStagedBatch(
             seqno=seqno,
             req_ids=list(req_ids),
             num_tokens_per_req=rows,
             hidden_size=hidden_size,
             tail_sizes=tail_sizes,
-            recv_bytes=numel * 2,
+            aux_rows=aux_rows,
+            recv_bytes=numel * 2 + aux_rows * LWD_MROPE_POSITION_DIMS * 8,
         )
         segments: list[tuple[LwdBuffer, int, int]] = []
         plan: list[tuple[LwdReqEmbed, int, int]] = []
@@ -494,10 +519,13 @@ class LwdHostStager:
                         tail_sizes,
                         refills[index],
                         prefix_nonces[index],
+                        with_positions=aux_rows > 0,
                     )
                     batch.request_hosts[req_id] = host
                     plan.append((host, dest_row, rows[index]))
                 segments.extend(self._d2h_segments(host, batch, source_row, dest_row, rows[index], batch.total_rows))
+                if aux_rows:
+                    batch.aux_segments.extend(self._aux_d2h_segments(host, source_row, dest_row, rows[index]))
                 source_row += rows[index]
             self._batches[seqno] = batch
             self._batch_reqs[seqno] = list(req_ids)
@@ -510,6 +538,32 @@ class LwdHostStager:
             batch.total_rows,
         )
         return segments
+
+    def aux_recv_segments(self, seqno: LwdStageKey) -> list[tuple[LwdBuffer, int, int]]:
+        """D2H destinations planned for one received UP aux frame."""
+        with self._lock:
+            batch = self._batches.get(seqno)
+            if batch is None:
+                raise LwdHostStageGeometryError(f"seqno={seqno}: no receive plan")
+            return list(batch.aux_segments)
+
+    def positions_segment_for(self, req_id: str, start: int, n_rows: int) -> tuple[LwdBuffer, int]:
+        """Host M-RoPE rows for one absolute prompt window."""
+        req = self.take_req(req_id)
+        if req is None or req.positions_host is None:
+            raise LwdHostStageGeometryError(f"req={req_id}: M-RoPE positions are not staged")
+        end = start + n_rows
+        if start < 0 or n_rows < 1 or end > req.prompt_rows:
+            raise LwdHostStageGeometryError(
+                f"req={req_id}: positions [{start}, {end}) exceed prompt_rows={req.prompt_rows}"
+            )
+        if end > req.recv_rows:
+            raise LwdHostStageGeometryError(
+                f"req={req_id}: positions [{start}, {end}) exceed received rows {req.recv_rows}"
+            )
+        numel = n_rows * LWD_MROPE_POSITION_DIMS
+        begin = start * LWD_MROPE_POSITION_DIMS
+        return req.positions_host[begin : begin + numel], numel
 
     def publish_received(self, seqno: LwdStageKey) -> list[tuple[str, int, int]]:
         """Publish active D2H arrivals and release the receive slot."""
@@ -605,7 +659,7 @@ class LwdHostStager:
                 self._retire_request(req_id, wait_for_plan=False)
             if req is None:
                 return 0
-            freed = (req.numel + req.tail_numel) * 2
+            freed = _request_host_bytes(req)
             self._host_bytes -= freed
             self._released_requests += 1
         return freed
@@ -702,6 +756,7 @@ class LwdHostStager:
         tail_sizes: tuple[int, ...],
         refill: bool,
         prefix_nonce: int,
+        with_positions: bool = False,
     ) -> LwdReqEmbed:
         host = self._reqs.get(req_id)
         if host is None:
@@ -720,12 +775,20 @@ class LwdHostStager:
                 prefix_nonce=prefix_nonce,
                 tail_off=prompt_rows * hidden_size if sum(tail_sizes) else -1,
                 tail_sizes=tail_sizes,
+                positions_host=(
+                    self._make_positions_buffer(prompt_rows * LWD_MROPE_POSITION_DIMS) if with_positions else None
+                ),
             )
             self._reqs[req_id] = host
-            self._host_bytes += (host.numel + host.tail_numel) * 2
+            self._host_bytes += _request_host_bytes(host)
             if offset > 0:
                 host.seed_prefix(offset)
-        elif host.prompt_rows != prompt_rows or host.hidden_size != hidden_size or host.tail_sizes != tail_sizes:
+        elif (
+            host.prompt_rows != prompt_rows
+            or host.hidden_size != hidden_size
+            or host.tail_sizes != tail_sizes
+            or (host.positions_host is not None) != with_positions
+        ):
             raise LwdHostStageGeometryError(f"req={req_id}: later chunk geometry differs from the first chunk")
         else:
             if host.prefix_nonce != prefix_nonce:
@@ -785,12 +848,40 @@ class LwdHostStager:
             segments.append((host.host[dest_start:dest_end], tail_sources[index], n_rows * per_row))
         return segments
 
+    def _aux_d2h_segments(
+        self,
+        host: LwdReqEmbed | None,
+        source_row: int,
+        dest_row: int,
+        n_rows: int,
+    ) -> list[tuple[LwdBuffer, int, int]]:
+        if host is None:
+            return []
+        if host.positions_host is None:
+            raise LwdHostStageGeometryError(f"req={host.req_id}: aux rows planned without position storage")
+        numel = n_rows * LWD_MROPE_POSITION_DIMS
+        dest_start = dest_row * LWD_MROPE_POSITION_DIMS
+        return [
+            (
+                host.positions_host[dest_start : dest_start + numel],
+                source_row * LWD_MROPE_POSITION_DIMS,
+                numel,
+            )
+        ]
+
     def _make_host_buffer(self, numel: int) -> LwdBuffer:
         if self._empty_factory is not None:
             return self._empty_factory(numel)
         import torch
 
         return torch.empty(numel, dtype=torch.bfloat16, pin_memory=True)
+
+    def _make_positions_buffer(self, numel: int) -> LwdBuffer:
+        if self._positions_factory is not None:
+            return self._positions_factory(numel)
+        import torch
+
+        return torch.empty(numel, dtype=torch.int64, pin_memory=True)
 
     def _make_device_buffer(self, numel: int) -> LwdBuffer:
         if self._device_factory is not None:

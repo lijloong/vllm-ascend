@@ -61,9 +61,15 @@ class LwdTransferQueue(LwdBaseTransferQueue):
                 lwd_get_payload_scrambler().descramble(tensor, seed=seed)
                 done_event = torch.npu.Event()
                 done_event.record()
-            if req.op == "recv" and req.stage_segments is not None:
+            if req.op == "recv" and (req.stage_segments is not None or req.aux_stage_segments is not None):
                 assert tensor is not None and done_event is not None
-                staged_event = self._stage_recv(tensor, done_event, req.stage_segments)
+                staged_event = self._stage_recv(
+                    tensor,
+                    aux_tensor,
+                    done_event,
+                    req.stage_segments,
+                    req.aux_stage_segments,
+                )
         future._bind(
             handles=handles,
             done_event=done_event,
@@ -90,14 +96,24 @@ class LwdTransferQueue(LwdBaseTransferQueue):
     def _stage_recv(
         self,
         tensor: torch.Tensor,
+        aux_tensor: torch.Tensor | None,
         done_event: torch.npu.Event,
-        segments: list[tuple[Any, int, int]],
+        segments: list[tuple[Any, int, int]] | None,
+        aux_segments: list[tuple[Any, int, int]] | None,
     ) -> torch.npu.Event:
         copy_stream = self._copy_stream()
         copy_stream.wait_event(done_event)
         with torch.npu.stream(copy_stream):
-            for dst, src_offset, numel in segments:
+            for dst, src_offset, numel in segments or ():
                 dst.copy_(tensor[src_offset : src_offset + numel], non_blocking=True)
+            if aux_segments:
+                if aux_tensor is None:
+                    raise RuntimeError("aux stage segments require an aux frame")
+                for dst, src_offset, numel in aux_segments:
+                    dst.copy_(
+                        aux_tensor[src_offset : src_offset + numel],
+                        non_blocking=True,
+                    )
             staged_event = torch.npu.Event()
             staged_event.record()
         return staged_event

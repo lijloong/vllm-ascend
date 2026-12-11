@@ -136,9 +136,10 @@ def test_arrival_harvest_and_mrope_pre_super_order() -> None:
     calls = _call_names(prepare)
     prime = next(lineno for lineno, name in calls if name == "_lwd_prime_mrope_positions")
     harvest = next(lineno for lineno, name in calls if name == "_lwd_harvest_up_batches")
+    apply_positions = next(lineno for lineno, name in calls if name == "_lwd_apply_up_mrope_positions")
     native = next(lineno for lineno, name in calls if name == "_prepare_inputs")
     inject = next(lineno for lineno, name in calls if name == "_lwd_inject_remote_embeds")
-    assert prime < harvest < native < inject
+    assert prime < harvest < apply_positions < native < inject
 
 
 def test_arrival_harvest_replaces_future_batches() -> None:
@@ -155,13 +156,14 @@ def test_arrival_harvest_replaces_future_batches() -> None:
     harvest = _segment(_RUNNER, "_lwd_harvest_up_batches")
     assert "_lwd_prompt_plan" in harvest
     assert "_lwd_stage_window" in harvest
-    assert harvest.count("dist.broadcast(") == 1
+    assert harvest.count("dist.broadcast(") == 2
+    assert "positions_dev" in harvest
     assert "torch.empty(numel" in harvest
 
 
 def test_h2d_window_event_order() -> None:
     stage = _segment(_RUNNER, "_lwd_stage_window")
-    assert stage.index("stream.wait_event(used_event)") < stage.index("_lwd_stage_one_request")
+    assert stage.index("stream.wait_event(self._lwd_win_used_ev[win_idx])") < stage.index("_lwd_stage_one_request")
     assert stage.index("_lwd_stage_one_request") < stage.index("ready_event.record(stream)")
     assert stage.index("ready_event.record(stream)") < stage.index("current_stream().wait_event(ready_event)")
     assert stage.index("current_stream().wait_event(ready_event)") < stage.index("stager.consume")

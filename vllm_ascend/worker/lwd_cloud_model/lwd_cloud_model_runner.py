@@ -22,6 +22,10 @@ from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
+from vllm.v1.lwd_control.lwd_model.lwd_evs import (
+    LWD_EVS_POSITION_DIMS,
+    lwd_evs_positions_enabled,
+)
 from vllm.v1.outputs import ModelRunnerOutput
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
@@ -90,6 +94,7 @@ class LwdUpWindow(NamedTuple):
     dev: torch.Tensor
     win_idx: int | None
     plan: list[LwdPromptWindow]
+    positions_dev: torch.Tensor | None = None
 
 
 class LwdDownPayload(NamedTuple):
@@ -314,6 +319,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 raise RuntimeError(f"[Lwd][cloud-runner] mrope prime req={new_req.req_id}: prompt length is missing")
             self._lwd_prime_mrope_positions(new_req.req_id, payload, prompt_len)
         windows = self._lwd_harvest_up_batches(num_scheduled_tokens, scheduler_output)
+        self._lwd_apply_up_mrope_positions(windows)
         # Native placeholder assembly contains only zeros. Skip its redundant
         # host copy and H2D; the arrival window below is authoritative.
         embeds_map = self.input_batch.req_prompt_embeds
@@ -800,6 +806,29 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             if idx is not None:
                 embeds_map.pop(idx, None)
 
+    def _lwd_apply_up_mrope_positions(self, windows: list[LwdUpWindow]) -> None:
+        """Overlay the edge's authoritative rows before native input prep."""
+        for up_window in windows:
+            positions_dev = up_window.positions_dev
+            if positions_dev is None:
+                continue
+            row = 0
+            for window in up_window.plan:
+                req_state = self.requests.get(window.req_id)
+                if req_state is None or req_state.mrope_positions is None:
+                    raise RuntimeError(f"[Lwd][cloud-runner] UP positions have no M-RoPE state for req={window.req_id}")
+                end = window.start + window.rows
+                positions = positions_dev[row : row + window.rows].view(window.rows, LWD_EVS_POSITION_DIMS).T.cpu()
+                req_state.mrope_positions[:, window.start : end].copy_(positions)
+                prompt_len = int(self.input_batch.num_prompt_tokens[window.req_index])
+                req_state.mrope_position_delta = int(req_state.mrope_positions.max().item()) + 1 - prompt_len
+                row += window.rows
+            if row != positions_dev.shape[0]:
+                raise RuntimeError(
+                    "[Lwd][cloud-runner] UP position rows do not match the "
+                    f"prompt window: consumed={row} rows={positions_dev.shape[0]}"
+                )
+
     def _lwd_harvest_up_batches(
         self,
         num_scheduled_tokens: np.ndarray,
@@ -838,19 +867,35 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         layout = self.lwd_up_layout()
         windows: list[LwdUpWindow] = []
         tp = get_tp_group()
+        evs_positions = lwd_evs_positions_enabled(self.vllm_config)
         for connection in sorted(grouped):
             connection_plan = grouped[connection]
-            numel = layout.numel(sum(window.rows for window in connection_plan))
+            total_rows = sum(window.rows for window in connection_plan)
+            numel = layout.numel(total_rows)
             connection_endpoint = worker._lwd_up_src_ranks[connection] == dist.get_rank()
+            positions_numel = total_rows * LWD_EVS_POSITION_DIMS
             if connection_endpoint:
                 stager = worker._lwd_stager
                 if stager is None:
                     raise RuntimeError("[Lwd][cloud-runner] endpoint rank without host stager")
                 dev, win_idx = self._lwd_window_device(numel, min_depth=len(grouped))
-                self._lwd_stage_window(stager, connection_plan, dev, win_idx, layout)
+                positions_dev = (
+                    torch.empty(positions_numel, dtype=torch.int64, device=self.device) if evs_positions else None
+                )
+                self._lwd_stage_window(
+                    stager,
+                    connection_plan,
+                    dev,
+                    win_idx,
+                    layout,
+                    positions_dev,
+                )
             else:
                 dev = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
                 win_idx = None
+                positions_dev = (
+                    torch.empty(positions_numel, dtype=torch.int64, device=self.device) if evs_positions else None
+                )
             if tp.world_size > 1:
                 work = dist.broadcast(
                     dev,
@@ -859,7 +904,15 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     async_op=True,
                 )
                 work.wait()
-            windows.append(LwdUpWindow(connection, dev, win_idx, connection_plan))
+                if positions_dev is not None:
+                    work = dist.broadcast(
+                        positions_dev,
+                        src=worker._lwd_up_src_ranks[connection],
+                        group=tp.device_group,
+                        async_op=True,
+                    )
+                    work.wait()
+            windows.append(LwdUpWindow(connection, dev, win_idx, connection_plan, positions_dev))
         return windows
 
     def _lwd_request_connection(self, req_id: str) -> ConnectionId:
@@ -904,6 +957,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         dev: torch.Tensor,
         win_idx: int,
         layout: LwdUpPayloadLayout,
+        positions_dev: torch.Tensor | None = None,
     ) -> None:
         """Submit host embeddings and tail segments on the dedicated H2D stream."""
         hidden_size = layout.hidden_size
@@ -931,11 +985,21 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                         non_blocking=True,
                     )
                     tail_offsets[index] += numel
+            if positions_dev is not None:
+                positions_offset = 0
+                for window in plan:
+                    host_positions, positions_numel = stager.positions_segment_for(
+                        window.req_id, window.start, window.rows
+                    )
+                    positions_dev[positions_offset : positions_offset + positions_numel].copy_(
+                        host_positions, non_blocking=True
+                    )
+                    positions_offset += positions_numel
             ready_event = torch.npu.Event()
             ready_event.record(stream)
         torch.npu.current_stream().wait_event(ready_event)
         if not self._lwd_h2d_verified:
-            self._lwd_verify_staged_plan(stager, plan, dev, layout)
+            self._lwd_verify_staged_plan(stager, plan, dev, layout, positions_dev)
             self._lwd_h2d_verified = True
             lwd_logger.info(
                 "[LWD][cloud-runner] H2D first-window verification complete; subsequent windows skip readback"
@@ -949,9 +1013,11 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         plan: list[LwdPromptWindow],
         dev: torch.Tensor,
         layout: LwdUpPayloadLayout,
+        positions_dev: torch.Tensor | None = None,
     ) -> None:
         """Verify each slice in one staged window after ready_event, before consume."""
         embed_offset = 0
+        positions_offset = 0
         tail_offsets = list(layout.segment_offsets(sum(window.rows for window in plan)))
         for window in plan:
             req = stager.take_req(window.req_id)
@@ -975,6 +1041,14 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     strict=False,
                 )
                 tail_offsets[index] += tail_numel
+            if positions_dev is not None:
+                host_positions, positions_numel = stager.positions_segment_for(window.req_id, window.start, window.rows)
+                self._lwd_h2d_verify_after_ready(
+                    positions_dev[positions_offset : positions_offset + positions_numel],
+                    host_positions,
+                    window.req_id,
+                )
+                positions_offset += positions_numel
 
     def _lwd_h2d_verify_after_ready(self, dst: torch.Tensor, src: torch.Tensor, rid: str, strict: bool = True) -> None:
         """Verify an asynchronous copy after ready_event and retry once on mismatch.

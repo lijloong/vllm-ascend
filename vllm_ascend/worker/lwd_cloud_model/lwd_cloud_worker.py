@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
+from vllm.v1.lwd_control.lwd_model.lwd_evs import LWD_EVS_POSITION_DIMS
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -282,6 +283,7 @@ class LwdCloudWorker(LwdWorkerBase):
         fields: LwdRecvHintFields,
         recv_buffer: Any,
         stage_segments: list[tuple[Any, int, int]],
+        aux_stage_segments: list[tuple[Any, int, int]],
         ready_event: Any | None,
     ) -> LwdTransferRequest:
         """Build a staged UP receive with the exact hash-payload geometry."""
@@ -293,7 +295,8 @@ class LwdCloudWorker(LwdWorkerBase):
             cloud_id=fields.connection.cloud_id,
             num_elements=self._lwd_up_layout.numel(fields.num_tokens),
             seqno=fields.seqno,
-            aux_num_elements=fields.aux_rows * 3,
+            aux_num_elements=fields.aux_rows * LWD_EVS_POSITION_DIMS,
+            aux_stage_segments=aux_stage_segments,
             recv_buffer=recv_buffer,
             recv_buffer_ready_event=ready_event,
             stage_segments=stage_segments,
@@ -726,8 +729,12 @@ class LwdCloudWorker(LwdWorkerBase):
             tail_sizes=self._lwd_up_tail_sizes,
             refills=fields.refills,
             prefix_nonces=fields.prefix_nonces,
+            aux_rows=fields.aux_rows,
         )
-        request = self._lwd_build_up_recv_request(fields, recv_buffer, segments, stager.allocation_event(slot))
+        aux_segments = stager.aux_recv_segments(stage_key)
+        request = self._lwd_build_up_recv_request(
+            fields, recv_buffer, segments, aux_segments, stager.allocation_event(slot)
+        )
         return lwd_get_data_plane().submit_recv(request)
 
     def _early_recv_quota(self, connections: list[ConnectionId]) -> int:

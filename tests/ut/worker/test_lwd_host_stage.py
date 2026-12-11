@@ -66,6 +66,7 @@ def make_stager(slots: int = 2, max_numel: int = 0) -> LwdHostStager:
         max_numel=max_numel,
         empty_factory=FakeBuffer,
         device_factory=FakeBuffer,
+        positions_factory=FakeBuffer,
     )
 
 
@@ -621,3 +622,45 @@ def test_mixed_batch_skips_old_generation_without_shifting_sources() -> None:
     assert stager.release_if_drained(stage_key(3))
     assert stager.release_request("live") == 24
     assert stager.release_if_drained(stage_key(1))
+
+
+def test_aux_positions_are_staged_with_the_main_frame() -> None:
+    stager = make_stager()
+    stager.allocate(stage_key(1), 2 * HIDDEN)
+    segments = stager.plan_recv_segments(
+        seqno=stage_key(1),
+        numel=2 * HIDDEN,
+        hidden_size=HIDDEN,
+        req_ids=["r0"],
+        num_tokens_per_req=[2],
+        prompt_lens=[4],
+        row_base=[2],
+        aux_rows=2,
+    )
+
+    assert [(view.start, source, size) for view, source, size in segments] == [(8, 0, 8)]
+    aux = stager.aux_recv_segments(stage_key(1))
+    assert [(view.start, source, size) for view, source, size in aux] == [(6, 0, 6)]
+    assert stager.host_bytes == 4 * HIDDEN * 2 + 4 * 3 * 8
+
+    assert stager.publish_received(stage_key(1)) == [("r0", 2, 2)]
+    positions, numel = stager.positions_segment_for("r0", 2, 2)
+    assert (positions.start, positions.numel(), numel) == (6, 6, 6)
+    assert stager.release_request("r0") == 4 * HIDDEN * 2 + 4 * 3 * 8
+    assert stager.host_bytes == 0
+
+
+def test_aux_rows_must_cover_the_whole_batch() -> None:
+    stager = make_stager()
+    stager.allocate(stage_key(1), 2 * HIDDEN)
+
+    with pytest.raises(LwdHostStageGeometryError, match="aux rows"):
+        stager.plan_recv_segments(
+            seqno=stage_key(1),
+            numel=2 * HIDDEN,
+            hidden_size=HIDDEN,
+            req_ids=["r0"],
+            num_tokens_per_req=[2],
+            prompt_lens=[2],
+            aux_rows=1,
+        )

@@ -114,10 +114,10 @@ def _request(num_elements: int = 6, **overrides: Any) -> LwdTransferRequest:
     return LwdTransferRequest(**values)
 
 
-def _queue() -> LwdTransferQueue:
+def _queue(channel: LwdChannelType = LwdChannelType.DOWN) -> LwdTransferQueue:
     return LwdTransferQueue(
         connection=ConnectionId(0, 0, 0),
-        channel_type=LwdChannelType.DOWN,
+        channel_type=channel,
         op="recv",
     )
 
@@ -171,6 +171,28 @@ def test_external_slot_and_segmented_d2h_order(npu_runtime: _NpuRuntime) -> None
     assert npu_runtime.copy_streams[0].waits == [future._done_event]
     assert future._done_event.recorded_stream is npu_runtime.channel_stream
     assert future._staged_event.recorded_stream is npu_runtime.copy_streams[0]
+
+
+def test_aux_frame_shares_the_main_staging_event(npu_runtime: _NpuRuntime) -> None:
+    main_dst = _destination(npu_runtime, 2)
+    aux_dst = _destination(npu_runtime, 2)
+    request = _request(
+        channel=LwdChannelType.UP,
+        recv_buffer=torch.arange(6),
+        stage_segments=[(main_dst, 1, 2)],
+        aux_num_elements=4,
+        aux_stage_segments=[(aux_dst, 2, 2)],
+    )
+
+    with patch.object(queue_module.torch, "empty", return_value=torch.arange(4)):
+        future = _queue(LwdChannelType.UP).submit(request)
+
+    copies = [operation for operation in npu_runtime.operations if operation[0] == "copy"]
+    assert [operation[1] for operation in copies] == [main_dst, aux_dst]
+    assert [operation[2].tolist() for operation in copies] == [[1, 2], [2, 3]]
+    assert future.result().aux_tensor is not None
+    assert future._staged_event is not None
+    assert len(npu_runtime.copy_streams) == 1
 
 
 def test_d2h_waits_for_post_descramble_event(

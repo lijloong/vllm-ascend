@@ -46,6 +46,24 @@ def _resolve_lwd_edge_model_runner_cls(
 class LwdEdgeWorker(LwdWorkerBase):
     """LWD edge worker: batch dispatch only (embed/unembed on the runner)."""
 
+    def lwd_skip_down_recv_seqno(self, connection_id, seqno: int) -> None:
+        """Skip a DOWN recv seqno in this worker's data-plane singleton."""
+        from vllm_ascend.distributed.lwd_data_plane.lwd_types import LwdChannelType
+
+        lwd_logger.info(
+            "[Lwd][edge-worker] DOWN skip RPC entered connection=%s seqno=%d",
+            connection_id,
+            seqno,
+        )
+        self.comm_service.skip_seqno(
+            LwdChannelType.DOWN, seqno, connection_id, op="recv"
+        )
+        lwd_logger.info(
+            "[Lwd][edge-worker] DOWN skip RPC completed connection=%s seqno=%d",
+            connection_id,
+            seqno,
+        )
+
     def init_device(self) -> None:
         # comm_service and group setup belong to the base init_device; see
         # LwdWorkerBase._init_lwd_data_plane。

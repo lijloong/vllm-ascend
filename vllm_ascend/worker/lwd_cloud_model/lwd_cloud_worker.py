@@ -298,6 +298,22 @@ class LwdCloudWorker(LwdWorkerBase):
         self._lwd_early_recv_thread: threading.Thread | None = None
         self._lwd_early_recv_stop = threading.Event()
 
+    def lwd_skip_up_recv_seqno(
+        self, connection: ConnectionId, seqno: int
+    ) -> bool | None:
+        """Advance the UP receive FIFO past a seqno discarded by gap recovery."""
+        if connection not in self._lwd_early_recv_connections:
+            return None
+        lwd_get_data_plane().skip_seqno(
+            LwdChannelType.UP, seqno, connection, op="recv"
+        )
+        lwd_logger.info(
+            "[LWD][pre-recv] skipped discarded UP seqno connection=%s seqno=%d",
+            connection,
+            seqno,
+        )
+        return True
+
     def lwd_set_connection_owner_epoch(self, connection: ConnectionId, epoch: int) -> None:
         """Start a new owner stream and isolate every old seqno ledger."""
         from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (

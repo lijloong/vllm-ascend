@@ -283,6 +283,43 @@ def test_slot_busy_and_abandon() -> None:
         stager.allocate(stage_key(3), 17)
 
 
+def test_mid_batch_allocation_failure_rolls_back_partial_state() -> None:
+    allocations = 0
+
+    def fail_second_allocation(numel: int) -> FakeBuffer:
+        nonlocal allocations
+        allocations += 1
+        if allocations == 2:
+            raise MemoryError("host allocation failed")
+        return FakeBuffer(numel)
+
+    stager = LwdHostStager(
+        device="cpu",
+        slots=1,
+        empty_factory=fail_second_allocation,
+        device_factory=FakeBuffer,
+    )
+    stager.allocate(stage_key(35), 2 * HIDDEN)
+    with pytest.raises(MemoryError, match="host allocation failed"):
+        stager.plan_recv_segments(
+            seqno=stage_key(35),
+            numel=2 * HIDDEN,
+            hidden_size=HIDDEN,
+            req_ids=["r0", "r1"],
+            num_tokens_per_req=[1, 1],
+            prompt_lens=[8, 8],
+            row_base=[0, 0],
+        )
+
+    assert stager.host_bytes == 0
+    assert stager.busy_slots() == []
+    assert not stager._reqs
+    assert not stager._req_connections
+    assert not stager._batches
+    assert not stager._batch_reqs
+    assert not stager._arrival_plan
+
+
 def test_abort_is_idempotent_and_release_is_at_request_end() -> None:
     stager = make_stager()
     plan_chunk(stager, 1, rows=2, prompt_rows=6)

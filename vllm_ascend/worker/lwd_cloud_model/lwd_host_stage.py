@@ -512,7 +512,9 @@ class LwdHostStager:
                         )
                         batch.request_hosts[req_id] = host
                         plan.append((host, dest_row, rows[index]))
-                    segments.extend(self._d2h_segments(host, batch, source_row, dest_row, rows[index], batch.total_rows))
+                    segments.extend(
+                        self._d2h_segments(host, batch, source_row, dest_row, rows[index], batch.total_rows)
+                    )
                     source_row += rows[index]
             except BaseException:
                 self._abandon_locked(seqno)
@@ -646,16 +648,8 @@ class LwdHostStager:
             return [seqno for seqno, req_ids in self._batch_reqs.items() if req_id in req_ids]
 
     def _retire_host(self, req: LwdReqEmbed) -> None:
-        refs = sum(
-            host is req
-            for batch in self._batches.values()
-            for host in batch.request_hosts.values()
-        )
-        refs += sum(
-            host is req
-            for plan in self._arrival_plan.values()
-            for host, _, _ in plan
-        )
+        refs = sum(host is req for batch in self._batches.values() for host in batch.request_hosts.values())
+        refs += sum(host is req for plan in self._arrival_plan.values() for host, _, _ in plan)
         if not refs:
             self._host_bytes -= (req.numel + req.tail_numel) * 2
             return
@@ -667,9 +661,7 @@ class LwdHostStager:
             for host in batch.request_hosts.values():
                 self._release_host_ref(host)
 
-    def _release_plan_refs(
-        self, plan: list[tuple[LwdReqEmbed, int, int]] | None
-    ) -> None:
+    def _release_plan_refs(self, plan: list[tuple[LwdReqEmbed, int, int]] | None) -> None:
         if plan is not None:
             for host, _, _ in plan:
                 self._release_host_ref(host)

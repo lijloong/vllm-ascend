@@ -26,6 +26,35 @@ from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
 
 LwdStageKey = tuple[ConnectionId, int]
 
+_DEFAULT_HOST_STAGE_MAX_BYTES = 4 << 30
+_DEFAULT_HOST_STAGE_MAX_REQUEST_BYTES = 1 << 30
+
+
+def _configured_host_stage_limits() -> tuple[int, int]:
+    """Read host-plane staging caps at construction, inside worker config context.
+
+    Explicit constructor arguments remain available to device-neutral callers.
+    Outside a vLLM config context (including torch-free tests), the documented
+    4 GiB instance and 1 GiB per-request defaults apply.
+    """
+    total = _DEFAULT_HOST_STAGE_MAX_BYTES
+    per_request = _DEFAULT_HOST_STAGE_MAX_REQUEST_BYTES
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+    except ImportError:
+        return total, per_request
+    vllm_config = get_current_vllm_config_or_none()
+    lwd_config = getattr(vllm_config, "lwd_config", None)
+    if lwd_config is None:
+        return total, per_request
+    host_plane = lwd_config.topology.deployment.data_plane_host
+    if host_plane is None:
+        return total, per_request
+    return (
+        int(getattr(host_plane, "host_stage_max_bytes", total)),
+        int(getattr(host_plane, "host_stage_max_request_bytes", per_request)),
+    )
+
 
 def _stage_sort_key(key: LwdStageKey) -> tuple[int, int, int, int]:
     connection, seqno = key
@@ -47,6 +76,10 @@ class LwdHostStageError(RuntimeError):
 
 class LwdHostStageSlotBusy(LwdHostStageError):
     """All device receive slots are owned; the caller must retry later."""
+
+
+class LwdHostStageCapacityError(LwdHostStageError):
+    """A batch would exceed the configured pinned host-storage budget."""
 
 
 class LwdHostStageGeometryError(LwdHostStageError):
@@ -258,12 +291,23 @@ class LwdHostStager:
         max_numel: int = 0,
         empty_factory: LwdBufferFactory | None = None,
         device_factory: LwdBufferFactory | None = None,
+        max_host_bytes: int | None = None,
+        max_request_host_bytes: int | None = None,
     ) -> None:
         if slots < 1:
             raise ValueError(f"slots must be >= 1, got {slots}")
+        configured_total, configured_request = _configured_host_stage_limits()
+        if max_host_bytes is None:
+            max_host_bytes = configured_total
+        if max_request_host_bytes is None:
+            max_request_host_bytes = configured_request
+        if max_host_bytes < 1 or max_request_host_bytes < 1:
+            raise ValueError("host staging byte limits must be positive")
         self.device = device
         self.slots = slots
         self.max_numel = max_numel
+        self.max_host_bytes = max_host_bytes
+        self.max_request_host_bytes = max_request_host_bytes
         self._empty_factory = empty_factory
         self._device_factory = device_factory
         self._lock = threading.Lock()
@@ -281,6 +325,7 @@ class LwdHostStager:
         self._last_delivered: LwdStageKey | None = None
         self._batch_reqs: dict[LwdStageKey, list[str]] = {}
         self._arrival_plan: dict[LwdStageKey, list[tuple[LwdReqEmbed, int, int]]] = {}
+        self._retired_hosts: dict[int, tuple[LwdReqEmbed, int]] = {}
         self._refill_done: list[tuple[ConnectionId, str, int]] = []
         self._host_bytes = 0
         self._released_requests = 0
@@ -388,9 +433,11 @@ class LwdHostStager:
             slot = self._seqno_slot.pop(seqno, -1)
             if slot >= 0:
                 self._slot_owner[slot] = -1
-            self._arrival_plan.pop(seqno, None)
+            plan = self._arrival_plan.pop(seqno, None)
             self._batch_reqs.pop(seqno, None)
             batch = self._batches.pop(seqno, None)
+            self._release_plan_refs(plan)
+            self._release_batch_refs(batch)
             self._complete_end_plan(seqno, delivered=False)
             if batch is None:
                 return
@@ -470,6 +517,9 @@ class LwdHostStager:
         segments: list[tuple[LwdBuffer, int, int]] = []
         plan: list[tuple[LwdReqEmbed, int, int]] = []
         with self._lock:
+            self._precheck_host_capacity(
+                seqno, req_ids, prompt_lens, hidden_size, tail_sizes, refills
+            )
             for req_id in req_ids:
                 self._req_connections.setdefault(req_id, seqno[0])
             source_row = 0
@@ -516,6 +566,7 @@ class LwdHostStager:
         connection = seqno[0]
         with self._lock:
             plan = self._arrival_plan.pop(seqno, None)
+            self._release_plan_refs(plan)
             if plan is None:
                 raise LwdHostStageGeometryError(f"seqno={seqno}: no arrival plan")
             rows: list[tuple[str, int, int]] = []
@@ -596,7 +647,7 @@ class LwdHostStager:
         return True
 
     def release_request(self, req_id: str) -> int:
-        """Release host storage and guard only its unpublished old plans."""
+        """Release active routing and account storage after old metadata drains."""
         with self._lock:
             req = self._reqs.pop(req_id, None)
             self._req_connections.pop(req_id, None)
@@ -606,7 +657,7 @@ class LwdHostStager:
             if req is None:
                 return 0
             freed = (req.numel + req.tail_numel) * 2
-            self._host_bytes -= freed
+            self._retire_host(req)
             self._released_requests += 1
         return freed
 
@@ -622,11 +673,52 @@ class LwdHostStager:
                 return False
             self._batch_reqs.pop(seqno, None)
             self._batches.pop(seqno, None)
+            self._release_batch_refs(batch)
             return True
 
     def batches_holding(self, req_id: str) -> list[LwdStageKey]:
         with self._lock:
             return [seqno for seqno, req_ids in self._batch_reqs.items() if req_id in req_ids]
+
+    def _retire_host(self, req: LwdReqEmbed) -> None:
+        refs = sum(
+            host is req
+            for batch in self._batches.values()
+            for host in batch.request_hosts.values()
+        )
+        refs += sum(
+            host is req
+            for plan in self._arrival_plan.values()
+            for host, _, _ in plan
+        )
+        if not refs:
+            self._host_bytes -= (req.numel + req.tail_numel) * 2
+            return
+        # Identity, not req_id, keeps a new generation separate from old buffers.
+        self._retired_hosts[id(req)] = (req, refs)
+
+    def _release_batch_refs(self, batch: LwdStagedBatch | None) -> None:
+        if batch is not None:
+            for host in batch.request_hosts.values():
+                self._release_host_ref(host)
+
+    def _release_plan_refs(
+        self, plan: list[tuple[LwdReqEmbed, int, int]] | None
+    ) -> None:
+        if plan is not None:
+            for host, _, _ in plan:
+                self._release_host_ref(host)
+
+    def _release_host_ref(self, host: LwdReqEmbed) -> None:
+        retired = self._retired_hosts.get(id(host))
+        if retired is None or retired[0] is not host:
+            return
+        req, refs = retired
+        if refs > 1:
+            self._retired_hosts[id(req)] = (req, refs - 1)
+            return
+        self._retired_hosts.pop(id(req))
+        self._host_bytes -= (req.numel + req.tail_numel) * 2
 
     def _retire_request(self, req_id: str, wait_for_plan: bool) -> None:
         if req_id in self._ended_req_ids:
@@ -691,6 +783,46 @@ class LwdHostStager:
         if numel != expected:
             raise LwdHostStageGeometryError(f"seqno={seqno}: payload {numel} != rows*(hidden+tail) = {expected}")
         return bases
+
+    def _precheck_host_capacity(
+        self,
+        seqno: LwdStageKey,
+        req_ids: list[str],
+        prompt_lens: list[int],
+        hidden_size: int,
+        tail_sizes: tuple[int, ...],
+        refills: list[bool],
+    ) -> None:
+        """Admit all new host buffers of a batch before allocating any of them.
+
+        The caller holds ``_lock`` through planning, so concurrent batches cannot
+        pass against the same free capacity. Existing, ended, aborted, and
+        refill-only requests need no new storage and are excluded.
+        """
+        elements_per_row = hidden_size + sum(tail_sizes)
+        new_request_bytes: dict[str, int] = {}
+        for index, req_id in enumerate(req_ids):
+            if (
+                req_id in new_request_bytes
+                or req_id in self._ended_req_ids
+                or req_id in self._reqs
+                or refills[index]
+            ):
+                continue
+            request_bytes = prompt_lens[index] * elements_per_row * 2
+            if request_bytes > self.max_request_host_bytes:
+                raise LwdHostStageCapacityError(
+                    f"seqno={seqno}: req={req_id} host bytes {request_bytes} exceed "
+                    f"per-request limit {self.max_request_host_bytes}"
+                )
+            new_request_bytes[req_id] = request_bytes
+        additional_bytes = sum(new_request_bytes.values())
+        if self._host_bytes + additional_bytes > self.max_host_bytes:
+            raise LwdHostStageCapacityError(
+                f"seqno={seqno}: batch needs {additional_bytes} new host bytes; "
+                f"{self._host_bytes} + {additional_bytes} exceeds instance limit "
+                f"{self.max_host_bytes}"
+            )
 
     def _request_for_chunk(
         self,

@@ -1258,6 +1258,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 captured[4],
                 captured[5],
                 self._lwd_captured_sampler_output,
+                getattr(self, "_lwd_grammar_bitmask", None),
             )
             # Keep every connection on every rank: TP0 returns all C2E
             # metadata to the engine, while each real channel endpoint sends
@@ -1281,6 +1282,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         batch_req_ids: list[str],
         discard_mask_np: np.ndarray,
         sampler_output: SamplerOutput,
+        allowed_bitmask: torch.Tensor | None,
     ) -> list[LwdDownPayload]:
         """Production DOWN collection (rank-replay): hidden packaging + global
         ranks + num_accepted.
@@ -1301,6 +1303,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         sampled = sampler_output.sampled_token_ids
         if sampled is None or sampled.dim() != 2 or logits is None:
             return []
+        if allowed_bitmask is not None and allowed_bitmask.device != logits.device:
+            allowed_bitmask = allowed_bitmask.to(logits.device, non_blocking=True)
         # batch_req_ids/discard_mask come from the capture-time snapshot
         # (same batch order as logits/hidden); the live input_batch is
         # never read here
@@ -1351,6 +1355,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     sampled,
                     group_valid,
                     batch_req_ids,
+                    allowed_bitmask=allowed_bitmask,
                 )
             else:
                 indices = spec_indices.get(connection)
@@ -1361,6 +1366,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     logits,
                     sampled,
                     indices=indices,
+                    allowed_bitmask=allowed_bitmask,
                 )
             if packed is None:
                 continue
@@ -1394,6 +1400,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         sampled: torch.Tensor,
         valid: np.ndarray,
         batch_req_ids: list[str],
+        allowed_bitmask: torch.Tensor | None = None,
     ) -> LwdDownSelection | None:
         """Non-spec row selection and rank computation (correspondence:
         equivalent to the not-is_spec branch of the original
@@ -1408,7 +1415,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         full_cover = all(valid[: len(batch_req_ids)])
         lg_sel = logits if full_cover else logits[idx]
         sm_sel = sampled[:, 0] if full_cover else sampled[idx][:, 0]
-        ranks = [self._lwd_token_rank_encoder.encode(lg_sel, sm_sel)]
+        allowed = None if allowed_bitmask is None else allowed_bitmask if full_cover else allowed_bitmask[idx]
+        ranks = [self._lwd_token_rank_encoder.encode(lg_sel, sm_sel, allowed)]
         hidden_packet = torch.cat([sample_hidden_states[i : i + 1] for i in idx])
         return LwdDownSelection(
             hidden_packet=hidden_packet,
@@ -1449,6 +1457,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         sampled: torch.Tensor,
         *,
         indices: LwdSpecDownIndices,
+        allowed_bitmask: torch.Tensor | None = None,
     ) -> LwdDownSelection:
         """Select and rank one connection's rows using staged spec indices."""
         buf = cast(torch.Tensor, indices.data)
@@ -1469,7 +1478,12 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         else:
             lg_rows = logits[sel_d]
             hidden_packet = sample_hidden_states[sel_d]
-        ranks = [self._lwd_token_rank_encoder.encode(lg_rows, sampled_rows)]
+        allowed = (
+            None
+            if allowed_bitmask is None
+            else (allowed_bitmask[:n_rows] if n_rows == total_rows else allowed_bitmask[sel_d])
+        )
+        ranks = [self._lwd_token_rank_encoder.encode(lg_rows, sampled_rows, allowed)]
         # Stale sampled slots (requests the spec step skipped may retain
         # the previous spec step's tokens): accepted/ranks/seg_lens are
         # all capped by the actual hidden row count — the row count is

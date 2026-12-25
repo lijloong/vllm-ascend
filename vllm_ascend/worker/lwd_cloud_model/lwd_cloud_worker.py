@@ -302,15 +302,11 @@ class LwdCloudWorker(LwdWorkerBase):
         self._lwd_early_recv_thread: threading.Thread | None = None
         self._lwd_early_recv_stop = threading.Event()
 
-    def lwd_skip_up_recv_seqno(
-        self, connection: ConnectionId, seqno: int
-    ) -> bool | None:
+    def lwd_skip_up_recv_seqno(self, connection: ConnectionId, seqno: int) -> bool | None:
         """Advance the UP receive FIFO past a seqno discarded by gap recovery."""
         if connection not in self._lwd_early_recv_connections:
             return None
-        lwd_get_data_plane().skip_seqno(
-            LwdChannelType.UP, seqno, connection, op="recv"
-        )
+        lwd_get_data_plane().skip_seqno(LwdChannelType.UP, seqno, connection, op="recv")
         lwd_logger.info(
             "[LWD][pre-recv] skipped discarded UP seqno connection=%s seqno=%d",
             connection,
@@ -342,12 +338,8 @@ class LwdCloudWorker(LwdWorkerBase):
         # must refuse admission when its completion watermark was not reset.
         reset_irecv_watermark(connection)
 
-    def _lwd_op_owner_epoch(
-        self, connection: ConnectionId, channel: LwdChannelType, seqno: int
-    ) -> int:
-        return self._lwd_op_owner_epochs.get(
-            (connection, channel, seqno), self._lwd_owner_epochs.get(connection, 0)
-        )
+    def _lwd_op_owner_epoch(self, connection: ConnectionId, channel: LwdChannelType, seqno: int) -> int:
+        return self._lwd_op_owner_epochs.get((connection, channel, seqno), self._lwd_owner_epochs.get(connection, 0))
 
     def _lwd_build_up_recv_request(
         self,
@@ -648,16 +640,8 @@ class LwdCloudWorker(LwdWorkerBase):
         for key in list(self._early_recv_pending):
             if key[0] == connection:
                 self._early_recv_pending.pop(key, None)
-        self._early_recv_report_pending = [
-            item
-            for item in self._early_recv_report_pending
-            if item[0] != connection
-        ]
-        self._early_recv_report_flushing = [
-            item
-            for item in self._early_recv_report_flushing
-            if item[0] != connection
-        ]
+        self._early_recv_report_pending = [item for item in self._early_recv_report_pending if item[0] != connection]
+        self._early_recv_report_flushing = [item for item in self._early_recv_report_flushing if item[0] != connection]
         self._early_recv_last_delivered.pop(connection, None)
 
     def drop_connection_early_recv(self, connection: ConnectionId) -> None:
@@ -778,9 +762,7 @@ class LwdCloudWorker(LwdWorkerBase):
         else:
             self._lwd_fail_early_recv_connection(connection, seqno, exc)
 
-    def _early_recv_overflow_victim_locked(
-        self, connection: ConnectionId
-    ) -> tuple[ConnectionId, int] | None:
+    def _early_recv_overflow_victim_locked(self, connection: ConnectionId) -> tuple[ConnectionId, int] | None:
         """Choose the largest backlog owner, breaking ties against the reporter."""
         counts: dict[ConnectionId, int] = {}
         first_seqnos: dict[ConnectionId, int] = {}
@@ -812,14 +794,9 @@ class LwdCloudWorker(LwdWorkerBase):
         connection, seqno, _payload = reports[0]
         while True:
             with self._early_recv_lock:
-                if (
-                    connection in self._early_recv_failed_connections
-                    or connection in self._early_recv_dropping
-                ):
+                if connection in self._early_recv_failed_connections or connection in self._early_recv_dropping:
                     return None
-                queued = len(self._early_recv_report_pending) + len(
-                    self._early_recv_report_flushing
-                )
+                queued = len(self._early_recv_report_pending) + len(self._early_recv_report_flushing)
                 if len(reports) <= _LWD_EARLY_RECV_MAX_PENDING_REPORTS and (
                     queued + len(reports) <= _LWD_EARLY_RECV_MAX_PENDING_REPORTS
                 ):
@@ -881,9 +858,7 @@ class LwdCloudWorker(LwdWorkerBase):
         key = (connection, LwdChannelType.UP, seqno)
         with self._early_recv_lock:
             if owner_epoch is None:
-                epoch = self._lwd_op_owner_epochs.pop(
-                    key, self._lwd_owner_epochs.get(connection, 0)
-                )
+                epoch = self._lwd_op_owner_epochs.pop(key, self._lwd_owner_epochs.get(connection, 0))
             else:
                 epoch = owner_epoch
                 if self._lwd_op_owner_epochs.get(key) == epoch:
@@ -893,9 +868,7 @@ class LwdCloudWorker(LwdWorkerBase):
             if pending is not None and int(pending.get("owner_epoch", 0)) == epoch:
                 self._early_recv_pending.pop(key, None)
             self._early_recv_report_pending = [
-                item
-                for item in self._early_recv_report_pending
-                if item[0] != connection or item[1] != seqno
+                item for item in self._early_recv_report_pending if item[0] != connection or item[1] != seqno
             ]
             self._early_recv_retire_seqnos.add(key)
             if key not in self._early_recv_reserved:
@@ -938,9 +911,7 @@ class LwdCloudWorker(LwdWorkerBase):
             if connection in self._early_recv_failed_connections:
                 return
             if owner_epoch is None:
-                epoch = self._lwd_op_owner_epochs.pop(
-                    key, self._lwd_owner_epochs.get(connection, 0)
-                )
+                epoch = self._lwd_op_owner_epochs.pop(key, self._lwd_owner_epochs.get(connection, 0))
             else:
                 epoch = owner_epoch
                 if self._lwd_op_owner_epochs.get(key) == epoch:
@@ -963,12 +934,8 @@ class LwdCloudWorker(LwdWorkerBase):
             exc,
         )
 
-    def _lwd_fail_connection_state(
-        self, connection: ConnectionId, seqno: int, exc: Exception
-    ) -> None:
-        lwd_observability.request_snapshot(
-            f"PRE_RECV_FAILURE connection={connection} seqno={seqno}"
-        )
+    def _lwd_fail_connection_state(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
+        lwd_observability.request_snapshot(f"PRE_RECV_FAILURE connection={connection} seqno={seqno}")
         with self._early_recv_lock:
             if connection in self._early_recv_failed_connections:
                 return
@@ -987,9 +954,7 @@ class LwdCloudWorker(LwdWorkerBase):
             seqno,
         )
 
-    def _lwd_fail_early_recv_connection(
-        self, connection: ConnectionId, seqno: int, exc: Exception
-    ) -> None:
+    def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
         """Permanently isolate failed peers without recursive overflow cascades."""
         failures = [(connection, seqno, exc)]
         while failures:
@@ -1003,20 +968,15 @@ class LwdCloudWorker(LwdWorkerBase):
             with self._early_recv_lock:
                 if connection in self._early_recv_terminal_reported:
                     continue
-                queued = len(self._early_recv_report_pending) + len(
-                    self._early_recv_report_flushing
-                )
+                queued = len(self._early_recv_report_pending) + len(self._early_recv_report_flushing)
                 if queued < _LWD_EARLY_RECV_MAX_PENDING_REPORTS:
-                    self._early_recv_report_pending.append(
-                        (connection, seqno, (connection, "error", seqno, repr(exc)))
-                    )
+                    self._early_recv_report_pending.append((connection, seqno, (connection, "error", seqno, repr(exc))))
                     self._early_recv_terminal_reported.add(connection)
                     continue
                 victim = self._early_recv_overflow_victim_locked(connection)
             if victim is None:
                 lwd_logger.error(
-                    "[LWD][pre-recv] terminal report capacity exhausted "
-                    "connection=%s seqno=%d",
+                    "[LWD][pre-recv] terminal report capacity exhausted connection=%s seqno=%d",
                     connection,
                     seqno,
                 )
@@ -1080,10 +1040,7 @@ class LwdCloudWorker(LwdWorkerBase):
             owner_epoch = fields.owner_epoch
             if self._early_recv_discarded.get(key) == owner_epoch:
                 return
-            pending_hints = sum(
-                queued_key[0] == fields.connection
-                for queued_key in self._early_recv_pending
-            )
+            pending_hints = sum(queued_key[0] == fields.connection for queued_key in self._early_recv_pending)
             if pending_hints >= _LWD_EARLY_RECV_MAX_PENDING_HINTS:
                 overflow = True
             else:
@@ -1208,8 +1165,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 if (
                     fields.connection in self._early_recv_failed_connections
                     or fields.connection in self._early_recv_dropping
-                    or self._early_recv_discarded.get(key)
-                    == self._lwd_op_owner_epochs.get(key, 0)
+                    or self._early_recv_discarded.get(key) == self._lwd_op_owner_epochs.get(key, 0)
                 ):
                     self._early_recv_retiring[key] = future
                     if self._early_recv_discarded.get(key) == self._lwd_op_owner_epochs.get(key, 0):
@@ -1264,9 +1220,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 (
                     key,
                     future,
-                    self._lwd_op_owner_epochs.get(
-                        key, self._lwd_owner_epochs.get(key[0], 0)
-                    ),
+                    self._lwd_op_owner_epochs.get(key, self._lwd_owner_epochs.get(key[0], 0)),
                 )
                 for key, future in sorted(
                     self._early_recv_futures.items(),
@@ -1370,22 +1324,12 @@ class LwdCloudWorker(LwdWorkerBase):
         stalled: set[ConnectionId] = set()
         try:
             for connection, seqno, payload in pending:
-                is_error_report = (
-                    isinstance(payload, tuple)
-                    and len(payload) == 4
-                    and payload[1] == "error"
-                )
-                if (
-                    connection in self._early_recv_dropping
-                    and connection not in self._early_recv_failed_connections
-                ):
+                is_error_report = isinstance(payload, tuple) and len(payload) == 4 and payload[1] == "error"
+                if connection in self._early_recv_dropping and connection not in self._early_recv_failed_connections:
                     # A reset/removed session must not deliver its old terminal
                     # into the replacement session's done MQ.
                     continue
-                if (
-                    connection in self._early_recv_failed_connections
-                    and not is_error_report
-                ):
+                if connection in self._early_recv_failed_connections and not is_error_report:
                     continue
                 if connection in stalled:
                     remaining.append((connection, seqno, payload))
@@ -1417,8 +1361,7 @@ class LwdCloudWorker(LwdWorkerBase):
                         if connection not in self._early_recv_terminal_io_errors:
                             self._early_recv_terminal_io_errors.add(connection)
                             lwd_logger.exception(
-                                "[Lwd][pre-recv] terminal report enqueue failed; "
-                                "will retry connection=%s seqno=%d",
+                                "[Lwd][pre-recv] terminal report enqueue failed; will retry connection=%s seqno=%d",
                                 connection,
                                 seqno,
                             )
@@ -1430,10 +1373,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 remaining = [
                     item
                     for item in remaining
-                    if (
-                        item[0] not in self._early_recv_failed_connections
-                        and item[0] not in self._early_recv_dropping
-                    )
+                    if (item[0] not in self._early_recv_failed_connections and item[0] not in self._early_recv_dropping)
                     or (
                         item[0] in self._early_recv_failed_connections
                         and isinstance(item[2], tuple)
@@ -1443,9 +1383,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 ]
                 # Older deferred reports precede reports queued concurrently
                 # with the lock-free MQ writes.
-                self._early_recv_report_pending = (
-                    remaining + self._early_recv_report_pending
-                )
+                self._early_recv_report_pending = remaining + self._early_recv_report_pending
 
     def _reap_lwd_down_sends(self) -> None:
         """Reap active and old-epoch DOWN sends without seqno key collisions."""
@@ -1457,9 +1395,7 @@ class LwdCloudWorker(LwdWorkerBase):
                         continue
                     futures.pop(seqno, None)
                     key = (connection, LwdChannelType.DOWN, seqno)
-                    epoch = self._lwd_op_owner_epochs.pop(
-                    key, self._lwd_owner_epochs.get(connection, 0)
-                )
+                    epoch = self._lwd_op_owner_epochs.pop(key, self._lwd_owner_epochs.get(connection, 0))
                     completed.append((connection, seqno, epoch, future))
             retained = []
             for connection, seqno, epoch, future in self._lwd_down_send_retiring:
@@ -1477,9 +1413,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 else:
                     self._lwd_contain_down_send(connection, seqno, exc, epoch)
 
-    def _lwd_submit_down_send(
-        self, connection: ConnectionId, hidden: Any
-    ) -> tuple[int, int, Exception | None]:
+    def _lwd_submit_down_send(self, connection: ConnectionId, hidden: Any) -> tuple[int, int, Exception | None]:
         """Allocate and track a DOWN send atomically with owner re-registration."""
         with self._early_recv_lock:
             seqno = self._lwd_next_down_seqno(connection)

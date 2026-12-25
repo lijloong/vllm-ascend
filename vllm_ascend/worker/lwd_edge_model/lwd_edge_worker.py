@@ -55,9 +55,7 @@ class LwdEdgeWorker(LwdWorkerBase):
             connection_id,
             seqno,
         )
-        self.comm_service.skip_seqno(
-            LwdChannelType.DOWN, seqno, connection_id, op="recv"
-        )
+        self.comm_service.skip_seqno(LwdChannelType.DOWN, seqno, connection_id, op="recv")
         lwd_logger.info(
             "[Lwd][edge-worker] DOWN skip RPC completed connection=%s seqno=%d",
             connection_id,

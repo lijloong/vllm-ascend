@@ -50,6 +50,7 @@ class LwdRecvHintFields(NamedTuple):
     prompt_lens: list[int]
     refills: list[bool]
     prefix_nonces: list[int]
+    owner_epoch: int = 0
 
 
 def make_recv_hint(
@@ -66,6 +67,7 @@ def make_recv_hint(
     prompt_lens: list[int],
     refills: list[bool] | None = None,
     prefix_nonces: list[int] | None = None,
+    owner_epoch: int = 0,
 ) -> dict[str, Any]:
     """Build one UP hint: the payload scramble generation pair plus the
     complete per-request chunk geometry."""
@@ -83,6 +85,7 @@ def make_recv_hint(
         "prompt_lens": [int(value) for value in prompt_lens],
         "refills": [bool(value) for value in (refills or ())],
         "prefix_nonces": list(prefix_nonces or ()),
+        "owner_epoch": int(owner_epoch),
     }
 
 
@@ -112,6 +115,7 @@ def hint_fields(hint: dict[str, Any]) -> LwdRecvHintFields | None:
             prompt_lens=[int(value) for value in hint["prompt_lens"]],
             refills=[bool(value) for value in hint.get("refills", [])],
             prefix_nonces=list(hint.get("prefix_nonces", [])),
+            owner_epoch=int(hint.get("owner_epoch", 0)),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -125,6 +129,8 @@ def hint_fields(hint: dict[str, Any]) -> LwdRecvHintFields | None:
     if not isinstance(fields.session_id, str) or not isinstance(fields.boot_id, str):
         return None
     if not fields.session_id or not fields.boot_id:
+        return None
+    if fields.owner_epoch < 0:
         return None
     if fields.seqno < 0 or fields.num_tokens <= 0 or not 0 <= fields.aux_rows <= fields.num_tokens:
         return None
@@ -230,6 +236,12 @@ _watermarks: dict[tuple[ConnectionId, LwdChannelType], int] = {}
 _lock = threading.Lock()
 
 LwdIrecvCompletion = tuple[ConnectionId, LwdChannelType, int]
+
+
+def reset_irecv_watermark(connection_id: ConnectionId) -> None:
+    """Reset only this connection's UP stream for a new owner epoch."""
+    with _lock:
+        _watermarks.pop((connection_id, LwdChannelType.UP), None)
 
 
 def register_hint_sender(

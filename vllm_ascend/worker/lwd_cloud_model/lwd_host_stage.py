@@ -281,6 +281,7 @@ class LwdHostStager:
         self._last_delivered: LwdStageKey | None = None
         self._batch_reqs: dict[LwdStageKey, list[str]] = {}
         self._arrival_plan: dict[LwdStageKey, list[tuple[LwdReqEmbed, int, int]]] = {}
+        self._retired_hosts: dict[int, tuple[LwdReqEmbed, int]] = {}
         self._refill_done: list[tuple[ConnectionId, str, int]] = []
         self._host_bytes = 0
         self._released_requests = 0
@@ -385,23 +386,33 @@ class LwdHostStager:
     def abandon(self, seqno: LwdStageKey) -> None:
         """Roll back a plan and allocation whose receive was never posted."""
         with self._lock:
-            slot = self._seqno_slot.pop(seqno, -1)
-            if slot >= 0:
-                self._slot_owner[slot] = -1
-            self._arrival_plan.pop(seqno, None)
-            self._batch_reqs.pop(seqno, None)
-            batch = self._batches.pop(seqno, None)
-            self._complete_end_plan(seqno, delivered=False)
-            if batch is None:
-                return
-            abandoned_reqs = set(batch.req_ids)
-            self._refill_done = [item for item in self._refill_done if item[1] not in abandoned_reqs]
-            for req_id in batch.created_req_ids:
-                req = self._reqs.get(req_id)
-                if req is not None and batch.request_hosts.get(req_id) is req and req._written_hi == req._stage_floor:
-                    self._reqs.pop(req_id)
-                    self._req_connections.pop(req_id, None)
-                    self._host_bytes -= (req.numel + req.tail_numel) * 2
+            self._abandon_locked(seqno)
+
+    def _abandon_locked(self, seqno: LwdStageKey) -> None:
+        slot = self._seqno_slot.pop(seqno, -1)
+        if slot >= 0:
+            self._slot_owner[slot] = -1
+        plan = self._arrival_plan.pop(seqno, None)
+        self._batch_reqs.pop(seqno, None)
+        batch = self._batches.pop(seqno, None)
+        self._release_plan_refs(plan)
+        self._release_batch_refs(batch)
+        self._complete_end_plan(seqno, delivered=False)
+        if batch is None:
+            return
+        abandoned_reqs = set(batch.req_ids)
+        self._refill_done = [item for item in self._refill_done if item[1] not in abandoned_reqs]
+        for req_id in batch.created_req_ids:
+            req = self._reqs.get(req_id)
+            batch_host = batch.request_hosts.get(req_id)
+            if batch_host is not None and req is not batch_host:
+                continue
+            if req is not None and req._written_hi != req._stage_floor:
+                continue
+            self._reqs.pop(req_id, None)
+            self._req_connections.pop(req_id, None)
+            if req is not None:
+                self._host_bytes -= (req.numel + req.tail_numel) * 2
 
     def abandon_connection(self, connection: ConnectionId) -> None:
         """Drop all staged and delivered state owned by one failed peer."""
@@ -470,38 +481,44 @@ class LwdHostStager:
         segments: list[tuple[LwdBuffer, int, int]] = []
         plan: list[tuple[LwdReqEmbed, int, int]] = []
         with self._lock:
-            for req_id in req_ids:
-                self._req_connections.setdefault(req_id, seqno[0])
-            source_row = 0
-            for index, req_id in enumerate(req_ids):
-                host: LwdReqEmbed | None = None
-                dest_row = bases[index]
-                existing = self._reqs.get(req_id)
-                if req_id in self._ended_req_ids:
-                    if req_id in self._end_waiting:
-                        self._end_waiting.discard(req_id)
-                        self._end_pending[req_id].add(seqno)
-                        self._end_after[req_id] = seqno
-                elif existing is None or not existing.aborted:
-                    if existing is None:
-                        batch.created_req_ids.append(req_id)
-                    host = self._request_for_chunk(
-                        req_id,
-                        rows[index],
-                        dest_row,
-                        prompt_lens[index],
-                        hidden_size,
-                        tail_sizes,
-                        refills[index],
-                        prefix_nonces[index],
-                    )
-                    batch.request_hosts[req_id] = host
-                    plan.append((host, dest_row, rows[index]))
-                segments.extend(self._d2h_segments(host, batch, source_row, dest_row, rows[index], batch.total_rows))
-                source_row += rows[index]
             self._batches[seqno] = batch
             self._batch_reqs[seqno] = list(req_ids)
             self._arrival_plan[seqno] = plan
+            try:
+                for req_id in req_ids:
+                    self._req_connections.setdefault(req_id, seqno[0])
+                source_row = 0
+                for index, req_id in enumerate(req_ids):
+                    host: LwdReqEmbed | None = None
+                    dest_row = bases[index]
+                    existing = self._reqs.get(req_id)
+                    if req_id in self._ended_req_ids:
+                        if req_id in self._end_waiting:
+                            self._end_waiting.discard(req_id)
+                            self._end_pending[req_id].add(seqno)
+                            self._end_after[req_id] = seqno
+                    elif existing is None or not existing.aborted:
+                        if existing is None:
+                            batch.created_req_ids.append(req_id)
+                        host = self._request_for_chunk(
+                            req_id,
+                            rows[index],
+                            dest_row,
+                            prompt_lens[index],
+                            hidden_size,
+                            tail_sizes,
+                            refills[index],
+                            prefix_nonces[index],
+                        )
+                        batch.request_hosts[req_id] = host
+                        plan.append((host, dest_row, rows[index]))
+                    segments.extend(
+                        self._d2h_segments(host, batch, source_row, dest_row, rows[index], batch.total_rows)
+                    )
+                    source_row += rows[index]
+            except BaseException:
+                self._abandon_locked(seqno)
+                raise
         lwd_logger.debug(
             "[Lwd][host-stage] PLAN seqno=%s dur=%.2fms reqs=%d rows=%d",
             seqno,
@@ -516,6 +533,7 @@ class LwdHostStager:
         connection = seqno[0]
         with self._lock:
             plan = self._arrival_plan.pop(seqno, None)
+            self._release_plan_refs(plan)
             if plan is None:
                 raise LwdHostStageGeometryError(f"seqno={seqno}: no arrival plan")
             rows: list[tuple[str, int, int]] = []
@@ -596,7 +614,7 @@ class LwdHostStager:
         return True
 
     def release_request(self, req_id: str) -> int:
-        """Release host storage and guard only its unpublished old plans."""
+        """Release active routing and account storage after old metadata drains."""
         with self._lock:
             req = self._reqs.pop(req_id, None)
             self._req_connections.pop(req_id, None)
@@ -606,7 +624,7 @@ class LwdHostStager:
             if req is None:
                 return 0
             freed = (req.numel + req.tail_numel) * 2
-            self._host_bytes -= freed
+            self._retire_host(req)
             self._released_requests += 1
         return freed
 
@@ -622,11 +640,42 @@ class LwdHostStager:
                 return False
             self._batch_reqs.pop(seqno, None)
             self._batches.pop(seqno, None)
+            self._release_batch_refs(batch)
             return True
 
     def batches_holding(self, req_id: str) -> list[LwdStageKey]:
         with self._lock:
             return [seqno for seqno, req_ids in self._batch_reqs.items() if req_id in req_ids]
+
+    def _retire_host(self, req: LwdReqEmbed) -> None:
+        refs = sum(host is req for batch in self._batches.values() for host in batch.request_hosts.values())
+        refs += sum(host is req for plan in self._arrival_plan.values() for host, _, _ in plan)
+        if not refs:
+            self._host_bytes -= (req.numel + req.tail_numel) * 2
+            return
+        # Identity, not req_id, keeps a new generation separate from old buffers.
+        self._retired_hosts[id(req)] = (req, refs)
+
+    def _release_batch_refs(self, batch: LwdStagedBatch | None) -> None:
+        if batch is not None:
+            for host in batch.request_hosts.values():
+                self._release_host_ref(host)
+
+    def _release_plan_refs(self, plan: list[tuple[LwdReqEmbed, int, int]] | None) -> None:
+        if plan is not None:
+            for host, _, _ in plan:
+                self._release_host_ref(host)
+
+    def _release_host_ref(self, host: LwdReqEmbed) -> None:
+        retired = self._retired_hosts.get(id(host))
+        if retired is None or retired[0] is not host:
+            return
+        req, refs = retired
+        if refs > 1:
+            self._retired_hosts[id(req)] = (req, refs - 1)
+            return
+        self._retired_hosts.pop(id(req))
+        self._host_bytes -= (req.numel + req.tail_numel) * 2
 
     def _retire_request(self, req_id: str, wait_for_plan: bool) -> None:
         if req_id in self._ended_req_ids:

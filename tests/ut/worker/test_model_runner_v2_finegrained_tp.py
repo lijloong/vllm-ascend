@@ -131,6 +131,56 @@ def test_lmhead_tp_pads_to_capacity_then_trims(at_capacity):
     assert result[2] is sampler_output.num_rejected
 
 
+@pytest.mark.parametrize("with_draft", [False, True], ids=["plain", "spec"])
+def test_lmhead_tp_structured_sampling_preserves_raw_logits(with_draft, monkeypatch):
+    runner = _make_runner(max_num_reqs=2, decode_query_len=1)
+    raw_logits = torch.arange(12, dtype=torch.float32).reshape(2, 6)
+    runner.model.compute_logits.side_effect = lambda _: raw_logits.clone()
+    captured = []
+    runner.model_state.capture_sample_logits = captured.append
+    runner.structured_outputs_worker.apply_grammar_bitmask.side_effect = lambda logits, *args: logits.fill_(
+        float("-inf")
+    )
+    input_batch = _make_input_batch(torch.tensor([0, 1]))
+    grammar_output = MagicMock()
+    grammar_output.structured_output_request_ids = ["structured"]
+    grammar_output.num_acceptable_drafts = [0]
+    if with_draft:
+        input_batch.num_draft_tokens = 1
+        input_batch.req_ids = ["structured"]
+        input_batch.num_draft_tokens_per_req = np.array([1], dtype=np.int32)
+        input_batch.expanded_local_pos = torch.tensor([0, 1])
+        input_batch.cu_num_logits = torch.tensor([0, 2])
+        monkeypatch.setattr("vllm.utils.torch_utils.is_pin_memory_available", lambda: False)
+
+    with patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=True):
+        runner.sample(torch.zeros(2, 6), input_batch, grammar_output)
+
+    assert len(captured) == 1
+    torch.testing.assert_close(captured[0], torch.arange(12, dtype=torch.float32).reshape(2, 6))
+    if with_draft:
+        sampled_logits = runner.rejection_sampler.call_args.args[0]
+    else:
+        sampled_logits = runner.sampler.call_args.args[0]
+    assert sampled_logits is not captured[0]
+    assert torch.isneginf(sampled_logits).all()
+
+
+def test_lmhead_tp_plain_sampling_reuses_raw_logits():
+    runner = _make_runner(max_num_reqs=1, decode_query_len=1)
+    raw_logits = torch.arange(6, dtype=torch.float32).reshape(1, 6)
+    runner.model.compute_logits.side_effect = lambda _: raw_logits
+    captured = []
+    runner.model_state.capture_sample_logits = captured.append
+
+    with patch("vllm_ascend.worker.v2.model_runner.lmhead_tp_enable", return_value=True):
+        runner.sample(torch.zeros(1, 6), _make_input_batch(torch.tensor([0])), None)
+
+    assert len(captured) == 1
+    assert captured[0].untyped_storage().data_ptr() == raw_logits.untyped_storage().data_ptr()
+    assert runner.sampler.call_args.args[0] is captured[0]
+
+
 def test_lmhead_tp_raises_when_logits_exceed_capacity():
     runner = _make_runner(max_num_reqs=8, decode_query_len=2)  # capacity 16
     input_batch = _make_input_batch(torch.arange(17))

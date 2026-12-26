@@ -2919,12 +2919,21 @@ class NPUModelRunner(GPUModelRunner):
         self.execute_model_state = None
 
         # Apply structured output bitmasks if present.
+        self._lwd_grammar_bitmask = None
         if grammar_output is not None:
             # here we are different from gpu_model_runner,
             # the apply_grammar_bitmask uses torch.compile to optimize this,ascend does not support it now
             logits_dtype = logits.dtype
             logits = logits.to("cpu").float()
-            apply_grammar_bitmask(scheduler_output, grammar_output, self.input_batch, logits)
+            applied_bitmask = apply_grammar_bitmask(
+                scheduler_output, grammar_output, self.input_batch, logits
+            )
+            lwd_config = self.vllm_config.lwd_config
+            if (
+                lwd_config is not None
+                and lwd_config.topology.feature_ctrl.mixed_structured_output
+            ):
+                self._lwd_grammar_bitmask = applied_bitmask
             logits = logits.to(self.device).to(logits_dtype)
 
         with record_function_or_nullcontext("sample_token"):

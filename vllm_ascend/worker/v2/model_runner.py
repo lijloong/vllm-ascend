@@ -1157,7 +1157,7 @@ class NPUModelRunner(GPUModelRunner):
         invalid_drafts = None
         # A diffusion prefill has no logit rows even when a bitmask row arrived.
         if grammar_output is not None and logits.shape[0] > 0:
-            # Apply grammar bitmask to the logits in-place.
+            logits = logits.clone()
             assert self.structured_outputs_worker is not None
             self.structured_outputs_worker.apply_grammar_bitmask(
                 logits,

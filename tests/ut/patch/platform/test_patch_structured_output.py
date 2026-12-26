@@ -1,33 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from inspect import signature
 from types import SimpleNamespace
 
 import pytest
 import vllm.v1.structured_output as structured_output
-from vllm.config.structured_outputs import StructuredOutputsConfig
 from vllm.exceptions import VLLMValidationError
-from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.structured_output import StructuredOutputManager, backend_guidance, backend_xgrammar
+from vllm.sampling_params import SamplingParams
+from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
 from vllm_ascend.patch.platform import patch_structured_output  # noqa: F401
-
-MODEL_CONFIG = SimpleNamespace(is_diffusion=False)
-
-
-def allow_guidance_tokenizer(monkeypatch) -> None:
-    """Accept the dummy tokenizer for the guidance backend.
-
-    Both supported vLLM lanes gate the guidance backend on
-    ``GuidanceBackend.is_tokenizer_supported``. The tests pass
-    ``tokenizer=object()``, so make the backend accept it.
-    """
-    monkeypatch.setattr(
-        backend_guidance.GuidanceBackend,
-        "is_tokenizer_supported",
-        staticmethod(lambda tokenizer: True),
-    )
 
 
 class FakeBackend:
@@ -63,7 +45,10 @@ def make_manager() -> StructuredOutputManager:
 
 def make_request(backend: str):
     sampling_params = SimpleNamespace(
-        structured_outputs=SimpleNamespace(_backend=backend),
+        structured_outputs=SimpleNamespace(
+            _backend=backend,
+            serialized_grammar_handle=None,
+        ),
         all_stop_token_ids={2},
     )
     return SimpleNamespace(
@@ -76,99 +61,11 @@ def make_request(backend: str):
     )
 
 
-def validate_structured_outputs(params, config):
-    original_validate = getattr(
+def test_sampling_params_validation_has_no_shared_config_lock():
+    assert not hasattr(
         SamplingParams,
-        patch_structured_output._ORIGINAL_VALIDATE_ATTR,
+        "_vllm_ascend_original_validate_structured_outputs",
     )
-    if "model_config" in signature(original_validate).parameters:
-        params._validate_structured_outputs(MODEL_CONFIG, config, tokenizer=object())
-    else:
-        params._validate_structured_outputs(config, tokenizer=object())
-
-
-def test_sampling_params_rejects_mixed_structured_output_backends(monkeypatch):
-    allow_guidance_tokenizer(monkeypatch)
-
-    def fake_validate_xgrammar(sampling_params):
-        schema = sampling_params.structured_outputs.json
-        if schema.get("force_guidance"):
-            raise VLLMValidationError("xgrammar unsupported")
-
-    monkeypatch.setattr(
-        backend_xgrammar,
-        "validate_xgrammar_grammar",
-        fake_validate_xgrammar,
-    )
-    monkeypatch.setattr(
-        backend_guidance,
-        "has_guidance_unsupported_json_features",
-        lambda schema: False,
-    )
-    monkeypatch.setattr(
-        backend_guidance,
-        "validate_guidance_grammar",
-        lambda sampling_params, tokenizer=None: None,
-    )
-
-    config = StructuredOutputsConfig(backend="auto")
-    xgrammar_params = SamplingParams(structured_outputs=StructuredOutputsParams(json={"type": "object"}))
-    validate_structured_outputs(xgrammar_params, config)
-
-    assert xgrammar_params.structured_outputs._backend == "xgrammar"
-    assert getattr(config, patch_structured_output._BACKEND_ATTR) == "xgrammar"
-
-    guidance_params = SamplingParams(structured_outputs=StructuredOutputsParams(json={"force_guidance": True}))
-    with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
-        validate_structured_outputs(guidance_params, config)
-
-
-def test_sampling_params_allows_consistent_guidance_backend(monkeypatch):
-    allow_guidance_tokenizer(monkeypatch)
-    monkeypatch.setattr(
-        backend_guidance,
-        "has_guidance_unsupported_json_features",
-        lambda schema: False,
-    )
-    monkeypatch.setattr(
-        backend_guidance,
-        "validate_guidance_grammar",
-        lambda sampling_params, tokenizer=None: None,
-    )
-
-    config = StructuredOutputsConfig(backend="guidance")
-    for _ in range(2):
-        params = SamplingParams(structured_outputs=StructuredOutputsParams(json={"type": "array"}))
-        validate_structured_outputs(params, config)
-
-        assert params.structured_outputs._backend == "guidance"
-        assert getattr(config, patch_structured_output._BACKEND_ATTR) == "guidance"
-
-
-def test_failed_first_validation_does_not_lock_config(monkeypatch):
-    allow_guidance_tokenizer(monkeypatch)
-    monkeypatch.setattr(
-        backend_xgrammar,
-        "validate_xgrammar_grammar",
-        lambda sampling_params: (_ for _ in ()).throw(VLLMValidationError("xgrammar error")),
-    )
-    monkeypatch.setattr(
-        backend_guidance,
-        "has_guidance_unsupported_json_features",
-        lambda schema: False,
-    )
-    monkeypatch.setattr(
-        backend_guidance,
-        "validate_guidance_grammar",
-        lambda sampling_params, tokenizer=None: (_ for _ in ()).throw(VLLMValidationError("guidance error")),
-    )
-
-    config = StructuredOutputsConfig(backend="auto")
-    params = SamplingParams(structured_outputs=StructuredOutputsParams(json={"force_guidance": True}))
-    with pytest.raises(VLLMValidationError, match="guidance error"):
-        validate_structured_outputs(params, config)
-
-    assert not hasattr(config, patch_structured_output._BACKEND_ATTR)
 
 
 def test_manager_rejects_mixed_structured_output_backends(monkeypatch):
@@ -180,13 +77,7 @@ def test_manager_rejects_mixed_structured_output_backends(monkeypatch):
     manager.grammar_init(xgrammar_request)
 
     assert isinstance(manager.backend, FakeXgrammarBackend)
-    assert (
-        getattr(
-            manager,
-            patch_structured_output._BACKEND_ATTR,
-        )
-        == "xgrammar"
-    )
+    assert manager.backend_name == "xgrammar"
     assert xgrammar_request.structured_output_request.grammar == (
         "FakeXgrammarBackend",
         StructuredOutputOptions.JSON,
@@ -198,18 +89,6 @@ def test_manager_rejects_mixed_structured_output_backends(monkeypatch):
         manager.grammar_init(guidance_request)
 
 
-def test_manager_rejects_mixed_backend_after_subclassed_backend_is_initialized():
-    manager = make_manager()
-    manager.backend = FakeXgrammarBackend(
-        manager.vllm_config,
-        manager.tokenizer,
-        manager.vllm_config.model_config.get_vocab_size(),
-    )
-
-    with pytest.raises(VLLMValidationError, match="already using 'xgrammar'.*'guidance'"):
-        manager.grammar_init(make_request("guidance"))
-
-
 def test_manager_allows_consistent_guidance_backend(monkeypatch):
     monkeypatch.setattr(structured_output, "GuidanceBackend", FakeGuidanceBackend)
 
@@ -219,7 +98,7 @@ def test_manager_allows_consistent_guidance_backend(monkeypatch):
         manager.grammar_init(request)
 
         assert isinstance(manager.backend, FakeGuidanceBackend)
-        assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "guidance"
+        assert manager.backend_name == "guidance"
         assert request.structured_output_request.grammar == (
             "FakeGuidanceBackend",
             StructuredOutputOptions.JSON,
@@ -234,10 +113,10 @@ def test_failed_first_backend_does_not_lock_manager(monkeypatch):
     with pytest.raises(ValueError, match="Unsupported structured output backend"):
         manager.grammar_init(make_request("unsupported"))
 
-    assert not hasattr(manager, patch_structured_output._BACKEND_ATTR)
+    assert manager.backend_name is None
 
     request = make_request("xgrammar")
     manager.grammar_init(request)
 
     assert isinstance(manager.backend, FakeXgrammarBackend)
-    assert getattr(manager, patch_structured_output._BACKEND_ATTR) == "xgrammar"
+    assert manager.backend_name == "xgrammar"

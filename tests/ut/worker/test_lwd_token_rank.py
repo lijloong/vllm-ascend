@@ -39,6 +39,47 @@ def make_runner() -> LwdCloudModelRunner:
     return runner
 
 
+def test_constrained_rank_is_allowed_set_ordinal() -> None:
+    encoder = LwdTokenRankEncoder()
+    logits = torch.tensor([[3.0, 2.0, 1.0, 0.0]]).repeat(4, 1)
+    selected = torch.tensor([0, 2, 1, -1])
+    allowed = torch.tensor([[0b0101], [0b0101], [0b0101], [0b0101]], dtype=torch.int32)
+
+    codes = encoder.encode(logits, selected, allowed_bitmask=allowed)
+
+    assert codes.tolist() == [-1, -2, torch.iinfo(torch.int32).min, 0]
+
+
+def test_constrained_rank_materializes_mask_words_for_npu_shift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_rshift = torch.Tensor.__rshift__
+
+    def npu_rshift(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+        if left.ndim == 3 and left.shape[-1] == 1 and right.numel() == 32:
+            raise RuntimeError("NPU right shift does not broadcast RHS")
+        return original_rshift(left, right)
+
+    monkeypatch.setattr(torch.Tensor, "__rshift__", npu_rshift)
+    codes = LwdTokenRankEncoder().encode(
+        torch.tensor([[3.0, 2.0, 1.0, 0.0]]),
+        torch.tensor([2]),
+        allowed_bitmask=torch.tensor([[0b0101]], dtype=torch.int32),
+    )
+
+    assert codes.tolist() == [-2]
+
+
+def test_full_mask_keeps_raw_rank() -> None:
+    codes = LwdTokenRankEncoder().encode(
+        torch.tensor([[3.0, 2.0, 1.0, 0.0]]),
+        torch.tensor([2]),
+        allowed_bitmask=torch.tensor([[-1]], dtype=torch.int32),
+    )
+
+    assert codes.tolist() == [2]
+
+
 def test_every_candidate_in_tied_and_non_max_groups() -> None:
     encoder = LwdTokenRankEncoder()
     values = torch.tensor(
@@ -112,6 +153,52 @@ def test_plain_collector_uses_deterministic_ranking() -> None:
     assert selection is not None
     assert selection.ranks[0].tolist() == [2, 0]
     assert select_token_batch(logits, selection.ranks[0].tolist()) == [2, 0]
+
+
+def test_plain_collector_encodes_constrained_rows_as_ordinals() -> None:
+    runner = make_runner()
+    logits = torch.tensor([[3.0, 2.0, 1.0, 0.0]]).repeat(2, 1)
+    hidden = torch.arange(4).reshape(2, 2).float()
+    allowed = torch.tensor([[0b0101], [-1]], dtype=torch.int32)
+
+    selection = runner._lwd_pack_plain_down_rows(
+        hidden,
+        logits,
+        torch.tensor([[2], [2]]),
+        np.array([True, True]),
+        ["constrained", "plain"],
+        allowed_bitmask=allowed,
+    )
+
+    assert selection is not None
+    assert selection.ranks[0].tolist() == [-2, 2]
+
+
+def test_spec_collector_maps_selected_rows_to_allowed_bitmask() -> None:
+    runner = make_runner()
+    runner._lwd_h2d_stage_i64 = torch.from_numpy
+    logits = torch.tensor([[3.0, 2.0, 1.0, 0.0]]).repeat(3, 1)
+    hidden = torch.arange(6).reshape(3, 2).float()
+    sampled = torch.tensor([[2, 0, -1]])
+    allowed = torch.tensor([[0b0101], [0b1001], [-1]], dtype=torch.int32)
+    indices = runner._lwd_prepare_spec_down_indices(
+        hidden,
+        SimpleNamespace(num_draft_tokens=[2]),
+        np.array([True]),
+        ["a"],
+    )
+    assert indices is not None
+    indices = indices._replace(data=runner._lwd_h2d_stage_i64(indices.data))
+
+    selection = runner._lwd_pack_spec_down_rows(
+        hidden,
+        logits,
+        sampled,
+        indices=indices,
+        allowed_bitmask=allowed,
+    )
+
+    assert selection.ranks[0].tolist() == [-2, -1, 0]
 
 
 def test_spec_collector_ranks_accepted_rows_and_masks_rejected_rows() -> None:
